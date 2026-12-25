@@ -8,15 +8,15 @@ on:
         required: false
         default: "master"
       build_mmq_variant:
-        description: "顺便编译一份 FORCE_MMQ 对比版 CUDA 核（多花约 3 分钟）"
+        description: "额外编译一份 FORCE_MMQ 对比版 CUDA 核"
         type: boolean
         required: false
-        default: true
+        default: false
 
 jobs:
   build-win-4060-14900hx:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout custom patches repo
@@ -46,6 +46,13 @@ jobs:
         shell: pwsh
         run: choco install ninja -y --no-progress
 
+      - name: Setup ccache (fast incremental rebuilds)
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: custom-win2022-sm89-avxvnni-cuda124
+          evict-old-files: 7d
+          max-size: "1G"
+
       - name: Build llama-server + i9-14900HX AVX-VNNI CPU + RTX 4060 SM89 CUDA
         shell: cmd
         run: |
@@ -61,7 +68,7 @@ jobs:
             -DGGML_BMI2=ON ^
             -DGGML_CUDA=ON ^
             -DCMAKE_CUDA_ARCHITECTURES=89 ^
-            -DGGML_CUDA_FA_ALL_QUANTS=ON ^
+            -DGGML_CUDA_FA_ALL_QUANTS=OFF ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DGGML_CUDA_NCCL=OFF ^
             -DLLAMA_BUILD_TESTS=OFF ^
@@ -69,10 +76,9 @@ jobs:
             -DLLAMA_BUILD_TOOLS=ON ^
             -DLLAMA_BUILD_SERVER=ON ^
             -DLLAMA_BUILD_BORINGSSL=OFF
-          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server ggml-cpu ggml-cuda
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target llama-server ggml-cpu ggml-cuda
 
-      - name: Build optional FORCE_MMQ CUDA kernel (for A/B test on RTX 4060)
+      - name: Build optional FORCE_MMQ CUDA kernel
         if: ${{ inputs.build_mmq_variant }}
         shell: cmd
         run: |
@@ -83,15 +89,14 @@ jobs:
             -DGGML_CPU=OFF ^
             -DGGML_CUDA=ON ^
             -DCMAKE_CUDA_ARCHITECTURES=89 ^
-            -DGGML_CUDA_FA_ALL_QUANTS=ON ^
+            -DGGML_CUDA_FA_ALL_QUANTS=OFF ^
             -DGGML_CUDA_FORCE_MMQ=ON ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DGGML_CUDA_NCCL=OFF ^
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_EXAMPLES=OFF ^
             -DLLAMA_BUILD_SERVER=OFF
-          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          cmake --build build_mmq --config Release -j %NINJA_JOBS% --target ggml-cuda
+          cmake --build build_mmq --config Release -j %NUMBER_OF_PROCESSORS% --target ggml-cuda
 
       - name: Package portable green zip
         shell: pwsh
@@ -103,7 +108,6 @@ jobs:
           if (Test-Path "build_mmq/bin/Release/ggml-cuda.dll") {
             Copy-Item "build_mmq/bin/Release/ggml-cuda.dll" "$out/ggml-cuda-mmq.dll.alt" -Force
           }
-          # Bundle CUDA 12.4 runtime DLLs so this package is 100% independent from LM Studio
           foreach ($sub in @("bin", "bin\x64", "lib")) {
             $src = Join-Path $env:CUDA_PATH $sub
             if (Test-Path $src) {
