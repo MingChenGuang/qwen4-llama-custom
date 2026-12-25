@@ -1,0 +1,123 @@
+name: Build Custom Qwen4 llama-server (i9-14900HX AVX-VNNI + RTX 4060 SM89)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "上游 ggml-org/llama.cpp 分支或 commit（默认最新 master）"
+        required: false
+        default: "master"
+      build_mmq_variant:
+        description: "顺便编译一份 FORCE_MMQ 对比版 CUDA 核（多花约 3 分钟）"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build-win-4060-14900hx:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout custom patches repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream ggml-org/llama.cpp
+        shell: pwsh
+        run: |
+          $ref = "${{ inputs.llama_ref }}"
+          if (-not $ref) { $ref = "master" }
+          git clone --depth 1 --branch $ref https://github.com/ggml-org/llama.cpp.git llama.cpp
+          git -C llama.cpp log -1 --oneline
+
+      - name: Apply custom C++ zero-loss patches
+        shell: pwsh
+        run: |
+          python patches/apply_patches.py llama.cpp
+          git -C llama.cpp diff --stat
+
+      - name: Setup CUDA 12.4 (official llama.cpp action)
+        uses: ./llama.cpp/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "12.4"
+          cuda_arch: "x64"
+
+      - name: Install Ninja
+        shell: pwsh
+        run: choco install ninja -y --no-progress
+
+      - name: Build llama-server + i9-14900HX AVX-VNNI CPU + RTX 4060 SM89 CUDA
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S llama.cpp -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=ON ^
+            -DGGML_AVX2=ON ^
+            -DGGML_AVX_VNNI=ON ^
+            -DGGML_FMA=ON ^
+            -DGGML_F16C=ON ^
+            -DGGML_BMI2=ON ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=89 ^
+            -DGGML_CUDA_FA_ALL_QUANTS=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DGGML_CUDA_NCCL=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_BORINGSSL=OFF
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server ggml-cpu ggml-cuda
+
+      - name: Build optional FORCE_MMQ CUDA kernel (for A/B test on RTX 4060)
+        if: ${{ inputs.build_mmq_variant }}
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S llama.cpp -B build_mmq -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=89 ^
+            -DGGML_CUDA_FA_ALL_QUANTS=ON ^
+            -DGGML_CUDA_FORCE_MMQ=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DGGML_CUDA_NCCL=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build_mmq --config Release -j %NINJA_JOBS% --target ggml-cuda
+
+      - name: Package portable green zip
+        shell: pwsh
+        run: |
+          $out = "dist"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "build/bin/Release/llama-server.exe" $out -Force
+          Copy-Item "build/bin/Release/*.dll" $out -Force
+          if (Test-Path "build_mmq/bin/Release/ggml-cuda.dll") {
+            Copy-Item "build_mmq/bin/Release/ggml-cuda.dll" "$out/ggml-cuda-mmq.dll.alt" -Force
+          }
+          # Bundle CUDA 12.4 runtime DLLs so this package is 100% independent from LM Studio
+          foreach ($sub in @("bin", "bin\x64", "lib")) {
+            $src = Join-Path $env:CUDA_PATH $sub
+            if (Test-Path $src) {
+              Get-ChildItem $src -Include "cudart64_*.dll","cublas64_*.dll","cublasLt64_*.dll" -File -ErrorAction SilentlyContinue |
+                ForEach-Object { Copy-Item $_.FullName $out -Force }
+            }
+          }
+          git -C llama.cpp log -1 --format="commit %H (%ci) %s" | Set-Content "$out/BUILD_INFO.txt" -Encoding UTF8
+          Get-ChildItem $out | Select-Object Name, @{N="MB";E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          7z a -mx=7 llama-custom-14900hx-4060.zip "$out/*"
+
+      - name: Upload portable package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-custom-14900hx-4060
+          path: llama-custom-14900hx-4060.zip
+          retention-days: 30
